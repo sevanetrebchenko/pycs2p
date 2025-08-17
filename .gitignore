@@ -1,0 +1,6 @@
+.idea
+venv
+
+# Project configuration files + account credentials
+.steamcache
+accounts.json
