@@ -3,9 +3,7 @@ import time
 import requests
 import rsa
 import base64
-import random
-import string
-import json
+import logging
 from steam.session import SteamSessionManager
 from steam.credentials import SteamCredentialStore, get_rsa_key_hash
 
@@ -22,10 +20,14 @@ class SteamClient:
             return False
 
         if self.session_manager.has_active_session(username):
+            print(f"Found existing session for account {username}")
+            print("Establishing authenticated session...")
             cookies = self.session_manager.get_session_cookies(username)
             self._configure_session(cookies)
+            print("Success")
             return True
 
+        print("Logging in...")
         success = self._login(username, password, save_credentials)
         return success
 
@@ -49,13 +51,19 @@ class SteamClient:
 
         if save_credentials:
             # Cache authentication details
+            print("Saving account details...")
             self.credential_store.register_account(username, password, rsa_params)
+            print("Success")
 
         # Save session details for re authentication later
+        print("Saving session details...")
         self.session_manager.save_session(username, tokens["access_token"], tokens["refresh_token"])
+        print("Success")
 
+        print("Establishing authenticated session...")
         cookies = self.session_manager.get_session_cookies(username)
         self._configure_session(cookies)
+        print("Success")
 
     def _get_password(self, username: str, password: str, rsa_params: dict) -> str:
         if not password:
@@ -64,16 +72,12 @@ class SteamClient:
                 # Found cached password for the specified username
                 if get_rsa_key_hash(rsa_params) == credentials["key"]:
                     # Password was hashed with the same key and is still valid
+                    print("Found existing credentials")
                     return credentials["password"]
 
         # Password was not provided or RSA hash differs, needs re-encryption
-        password = password or input("Enter password: ").strip()
+        password = password or input(f"Enter password for account {username}: ").strip()
         return self._encrypt_password(password, rsa_params)
-
-    def _validate_password(self, password: str, credentials: dict, rsa_params: dict) -> bool:
-        if get_rsa_key_hash(rsa_params) != credentials["key"]:
-            return False
-        return self._encrypt_password(password, rsa_params) == credentials["password"]
 
     def _login_with_credentials(self, username: str, password: str, rsa_params: dict) -> dict:
         url = "https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaCredentials/v1/"
@@ -103,6 +107,7 @@ class SteamClient:
 
         # Priority order: mobile approval (4) > mobile 2FA code (3) > email code (2)
         if 4 in confirmation_types:
+            print("Waiting on mobile confirmation...")
             return True  # Confirmation will be detected when polling for tokens
 
         # Manual confirmation types
@@ -118,6 +123,7 @@ class SteamClient:
             if code:
                 return self._submit_steamguard_code(login_response["client_id"], code, "email")
 
+        print("Unknown / invalid sign-in confirmation type")
         return False
 
     def _submit_steamguard_code(self, client_id: str, code: str, confirmation_type: str) -> bool:
@@ -172,6 +178,7 @@ class SteamClient:
                 time.sleep(interval)
                 continue
 
+            print("Successfully authenticated with Steam")
             return {
                 "refresh_token": refresh_token,
                 "access_token": data["access_token"]  # Required
@@ -195,27 +202,6 @@ class SteamClient:
         session.cookies.update(cookies)
 
         self.session = session
-
-    def _refresh_session_tokens(self, username: str) -> bool:
-        #
-        # if not refresh_token:
-        #     return False
-        #
-        # try:
-        #     response = self._api_call("IAuthenticationService", "GenerateAccessTokenForApp", {
-        #         "refresh_token": refresh_token,
-        #         "platform_type": "1"
-        #     })
-        #
-        #     new_token = response.get("response", {}).get("access_token")
-        #     if new_token:
-        #         tokens["access_token"] = new_token
-        #         return True
-        #
-        # except SteamAuthError:
-        #     pass
-
-        return False
 
     def __enter__(self):
         return self

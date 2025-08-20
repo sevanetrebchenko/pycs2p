@@ -18,6 +18,14 @@ import requests
 #     ...
 # }
 
+def parse_token(token) -> dict:
+    # Get payload from JWT token structure: header.payload.signature
+    # Note: payload is encoded in Base64
+    payload = token.split(".")[1]
+    payload += "=" * (4 - len(payload) % 4)
+    return json.loads(base64.b64decode(payload))
+
+
 class SteamSessionManager:
     def __init__(self, session_file="steam_sessions.json"):
         self.session_file = session_file
@@ -74,41 +82,59 @@ class SteamSessionManager:
 
     def _refresh_session_tokens(self, username: str):
         if username not in self.session_data:
-            return
+            return False
 
         session = self.session_data[username]
 
+        # Access tokens are short-lived (1-2 hours) JWT tokens that are used to authenticate API calls
+
+        # Refresh tokens are long-lived and are used to obtain fresh access tokens via the GenerateAccessTokenForApp API
+        # Refresh tokens can be automatically renewed / rotated by Steam when renewal_type = 1
+        # Note that this is not guaranteed, and requires full re-authentication (username + password) if expired
+        access_token = session["access_token"]
+        refresh_token = session["refresh_token"]
         url = "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/"
         request = {
-            "refresh_token": session["refresh_token"],
-            "platform_type": "1"
+            "refresh_token": refresh_token,
+            "steamid": self._get_steamid(access_token),  # SteamID is embedded in access token even if it's expired
+            "renewal_type": "1"  # Renew refresh token, if necessary
         }
 
-        max_retries = 5
-        for attempt in range(max_retries):
-            response = requests.post(url, data=request, timeout=10)
+        response = requests.post(url, data=request, timeout=10)
 
-            if response.ok:
-                data = response.json()["response"]
-                if data.get("access_token"):
-                    session["access_token"] = data["access_token"]
-                    session["last_updated_time"] = time.time()
-                    self._save_session_data()
-                    break
+        if response.ok:
+            data = response.json()["response"]
+            updated = False
 
-            if response.status_code == 401:
-                # Session tokens are no longer valid, remove session
-                del self.session_data[username]
-                break
+            # Empty 200 response - current access / refresh token pair is still valid, no change necessary
 
-            if attempt < max_retries - 1:
-                time.sleep(2 ** attempt)
+            # Always take fresh token if provided
+            if data.get("access_token"):
+                session["access_token"] = data["access_token"]
+                updated = True
+            if data.get("refresh_token"):
+                session["refresh_token"] = data["refresh_token"]
+                updated = True
+
+            if updated:
+                print("Refreshed session tokens")
+                session["last_updated_time"] = time.time()
+
+            self._save_session_data()
+            return True
+
+        if response.status_code in [400, 401, 403]:
+            # Session tokens are no longer valid, remove session
+            del self.session_data[username]
+            return False
+
+        print(f"Failed to refresh tokens ({response.status_code})")
+
+    def _is_access_token_valid(self, access_token: str) -> bool:
+        data = parse_token(access_token)
+        # Token is considered invalid if it expires within the next 5 minutes
+        return time.time() < (data["exp"] - 300)
 
     def _get_steamid(self, access_token: str) -> str:
-        """Extracts account SteamID embedded in the JWT access token provided by Steam"""
-        # Get payload from JWT token structure: header.payload.signature
-        # Note: payload is encoded in Base64
-        payload = access_token.split(".")[1]
-        payload += "=" * (4 - len(payload) % 4)
-        data = json.loads(base64.b64decode(payload))
-        return data["sub"]  # Return subject
+        data = parse_token(access_token)
+        return data["sub"]  # Subject field of Steam access token contains SteamID
