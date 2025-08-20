@@ -9,6 +9,7 @@ import json
 from steam.session import SteamSessionManager
 from steam.credentials import SteamCredentialStore, get_rsa_key_hash
 
+
 class SteamClient:
     def __init__(self):
         self.session_manager = SteamSessionManager()
@@ -53,7 +54,7 @@ class SteamClient:
         # Save session details for re authentication later
         self.session_manager.save_session(username, tokens["access_token"], tokens["refresh_token"])
 
-        cookies = self._get_session_cookies(tokens)
+        cookies = self.session_manager.get_session_cookies(username)
         self._configure_session(cookies)
 
     def _get_password(self, username: str, password: str, rsa_params: dict) -> str:
@@ -176,27 +177,6 @@ class SteamClient:
                 "access_token": data["access_token"]  # Required
             }
         return {}
-
-    def _get_session_cookies(self, tokens: dict) -> dict:
-        access_token = tokens["access_token"]
-        steamid = self._get_steamid(access_token)
-
-        # Cookies follow a strict pattern and can be (re)generated at runtime
-        return {
-            "sessionid": "".join(random.choices(string.ascii_lowercase + string.digits, k=24)),
-            "steamLoginSecure": f"{steamid}%7C%7C{access_token}",
-            "steamRefresh_steam": tokens["refresh_token"],
-            "steamCountry": "US%7C"
-        }
-
-    def _get_steamid(self, access_token: str) -> str:
-        """Extracts account SteamID embedded in the JWT access token provided by Steam"""
-        # Get payload from JWT token structure: header.payload.signature
-        # Note: payload is encoded in Base64
-        payload = access_token.split(".")[1]
-        payload += "=" * (4 - len(payload) % 4)
-        data = json.loads(base64.b64decode(payload))
-        return data["sub"]  # Return subject
 
     def _configure_session(self, cookies: dict) -> None:
         session = requests.session()

@@ -8,6 +8,16 @@ import string
 import requests
 
 
+# Session structure
+# {
+#     username (str): {
+#         "access_token": str,
+#         "refresh_token": str
+#     },
+#     { ... },
+#     ...
+# }
+
 class SteamSessionManager:
     def __init__(self, session_file="steam_sessions.json"):
         self.session_file = session_file
@@ -15,82 +25,84 @@ class SteamSessionManager:
 
     def _load_session_data(self) -> dict:
         if not os.path.exists(self.session_file):
-            return {"accounts": []}
+            return {}
 
         with open(self.session_file, "r") as file:
             return json.load(file)
 
     def _save_session_data(self) -> None:
-        self.session_data["last_updated_time"] = time.time()
         try:
             with open(self.session_file, "w") as file:
                 json.dump(self.session_data, file, indent=4)
         except Exception as e:
             print(f"Failed to save session file: {e}")
 
-    def save_session(self, username: str, access_token: str, refresh_token: str) -> None:
-        """
-        Writes session data to session cache
-        Session structure:
-        {
-            "profile": {
-                "username": str,
-                "steamid": str
-            },
-            "session": {
-                "access_token": str,
-                "refresh_token": str,
-            },
-            "last_updated_time": str,
+    def save_session(self, username: str, access_token: str, refresh_token: str):
+        self.session_data[username] = {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "steamid": self._get_steamid(access_token),
+            "last_updated_time": time.time()
         }
-        """
-        pass
-
-    def remove_session(self, username: str) -> None:
-        accounts = self.session_data.get("accounts", [])
-        self.session_data["accounts"] = [account for account in accounts if account.get("profile", {}).get("username") != username]
+        self._save_session_data()
 
     def get_session_cookies(self, username: str) -> dict:
         """Gets session cookies for authenticating web requests"""
-        session = self._get_valid_session(username)
-        if not session:
+        if not self.has_active_session(username):
             return {}
 
-        tokens = session["tokens"]
-        profile = session["profile"]
+        session = self.session_data[username]
+        access_token = session["access_token"]
 
-        access_token = tokens["access_tokens"]
-        steamid = profile["steamid"]
+        # Cache steamid to avoid repeated JWT parsing
+        if "steamid" not in session:
+            session["steamid"] = self._get_steamid(access_token)
 
-        # Cookies follow a strict pattern and can be (re)generated at runtime
+        steamid = session["steamid"]
+
+        # Cookies follow a strict pattern and can be (re) generated at runtime
         return {
             "sessionid": "".join(random.choices(string.ascii_lowercase + string.digits, k=24)),
-            "steamLoginSecure": f"{steamid}%7C%7C{access_token}"
+            "steamLoginSecure": f"{steamid}%7C%7C{access_token}",
+            "steamRefresh_steam": session["refresh_token"],
+            "steamCountry": "US%7C"
         }
-
-    def _get_session_data(self, username: str) -> dict:
-        for account in self.session_data["accounts"]:
-            if account["profile"]["username"] == username:
-                return account
-        return {}
 
     def has_active_session(self, username: str) -> bool:
-        account = self._get_session_data(username)
-        if not account:
-            return False
+        self._refresh_session_tokens(username)
+        return username in self.session_data
 
-        payload = {
-            "refresh_token": account["session"]["refresh_token"],
-            "platform_type": "1"  # SteamClient
+    def _refresh_session_tokens(self, username: str):
+        if username not in self.session_data:
+            return
+
+        session = self.session_data[username]
+
+        url = "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/"
+        request = {
+            "refresh_token": session["refresh_token"],
+            "platform_type": "1"
         }
-        response = requests.post("https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/", data=payload)
-        if not response.ok:
-            # Failed to generate access token
-            return False
 
-        # Update session tokens
-        account["session"]["access_token"] = response.json()["response"]["access_token"]
-        return True
+        max_retries = 5
+        for attempt in range(max_retries):
+            response = requests.post(url, data=request, timeout=10)
+
+            if response.ok:
+                data = response.json()["response"]
+                if data.get("access_token"):
+                    session["access_token"] = data["access_token"]
+                    session["last_updated_time"] = time.time()
+                    self._save_session_data()
+                    break
+
+            if response.status_code == 401:
+                # Session tokens are no longer valid, remove session
+                del self.session_data[username]
+                break
+
+            if attempt < max_retries - 1:
+                time.sleep(2 ** attempt)
 
     def _get_steamid(self, access_token: str) -> str:
         """Extracts account SteamID embedded in the JWT access token provided by Steam"""
