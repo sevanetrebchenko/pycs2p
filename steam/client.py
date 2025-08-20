@@ -15,7 +15,11 @@ class SteamClient:
         self.credential_store = SteamCredentialStore()
         self.session = None
 
-    def authenticate(self, username: str, password: str = None) -> bool:
+    def authenticate(self, username: str = None, password: str = None, save_credentials: bool = True) -> bool:
+        username = username or input("Enter Steam account username: ").strip()
+        if not username:
+            return False
+
         if self.session_manager.has_active_session(username):
             cookies = self.session_manager.get_session_cookies(username)
             self._configure_session(cookies)
@@ -25,7 +29,7 @@ class SteamClient:
         if not password:
             return False
 
-        success = self._login(username, password)
+        success = self._login(username, password, save_credentials)
         return success
 
     def _get_password(self, username: str) -> str:
@@ -36,7 +40,7 @@ class SteamClient:
 
         return input(f"Password for '{username}': ").strip()
 
-    def _login(self, username: str, password: str) -> bool:
+    def _login(self, username: str, password: str, save_credentials: bool) -> bool:
         # The account password is encrypted with Steam's public RSA key for an extra layer of security
         rsa_params = self._fetch_rsa_params(username)
         password = self._encrypt_password(password, rsa_params)
