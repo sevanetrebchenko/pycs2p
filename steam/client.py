@@ -7,7 +7,7 @@ import random
 import string
 import json
 from steam.session import SteamSessionManager
-from steam.credentials import SteamCredentialStore
+from steam.credentials import SteamCredentialStore, get_rsa_key_hash
 
 class SteamClient:
     def __init__(self):
@@ -25,25 +25,13 @@ class SteamClient:
             self._configure_session(cookies)
             return True
 
-        password = password or self._get_password(username)
-        if not password:
-            return False
-
         success = self._login(username, password, save_credentials)
         return success
 
-    def _get_password(self, username: str) -> str:
-        """Get password from store or prompt user"""
-        if self.credential_store.has_account_registration(username):
-            creds = self.credential_store.get_account_credentials(username)
-            return creds.get("password")
-
-        return input(f"Password for '{username}': ").strip()
-
     def _login(self, username: str, password: str, save_credentials: bool) -> bool:
         # The account password is encrypted with Steam's public RSA key for an extra layer of security
-        rsa_params = self._fetch_rsa_params(username)
-        password = self._encrypt_password(password, rsa_params)
+        rsa_params = self._retrieve_rsa_params(username)
+        password = self._get_password(username, password, rsa_params)
 
         response = self._login_with_credentials(username, password, rsa_params)
         if not response:
@@ -58,11 +46,33 @@ class SteamClient:
         if not tokens:
             return False
 
+        if save_credentials:
+            # Cache authentication details
+            self.credential_store.register_account(username, password, rsa_params)
+
         # Save session details for re authentication later
         self.session_manager.save_session(username, tokens["access_token"], tokens["refresh_token"])
 
         cookies = self._get_session_cookies(tokens)
         self._configure_session(cookies)
+
+    def _get_password(self, username: str, password: str, rsa_params: dict) -> str:
+        if not password:
+            credentials = self.credential_store.get_account_credentials(username)
+            if credentials:
+                # Found cached password for the specified username
+                if get_rsa_key_hash(rsa_params) == credentials["key"]:
+                    # Password was hashed with the same key and is still valid
+                    return credentials["password"]
+
+        # Password was not provided or RSA hash differs, needs re-encryption
+        password = password or input("Enter password: ").strip()
+        return self._encrypt_password(password, rsa_params)
+
+    def _validate_password(self, password: str, credentials: dict, rsa_params: dict) -> bool:
+        if get_rsa_key_hash(rsa_params) != credentials["key"]:
+            return False
+        return self._encrypt_password(password, rsa_params) == credentials["password"]
 
     def _login_with_credentials(self, username: str, password: str, rsa_params: dict) -> dict:
         url = "https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaCredentials/v1/"
@@ -83,57 +93,30 @@ class SteamClient:
     def _complete_steamguard_challenge(self, login_response: dict) -> bool:
         allowed_confirmations = login_response.get("allowed_confirmations", [])
         if not allowed_confirmations:
-            # TODO: should this be True?
-            return False
+            return True  # No 2FA needed
 
+        # Steam authentication requirements are alternate, not cumulative
+        # Once any one method is satisfied, authentication is complete
+        # Furthermore, authentication tokens are only returned on the first successful authentication method
         confirmation_types = [c.get("confirmation_type") for c in allowed_confirmations]
 
-        needs_mobile_confirmation = any(c == 4 for c in confirmation_types)
-        if needs_mobile_confirmation and not self._wait_for_approval(login_response):
-            return False
+        # Priority order: mobile approval (4) > mobile 2FA code (3) > email code (2)
+        if 4 in confirmation_types:
+            return True  # Confirmation will be detected when polling for tokens
 
-        # 'allowed_confirmations' is a dict
-        for confirmation_type in confirmation_types:
-            if confirmation_type == 2:
-                # Email confirmation
-                code = input("Enter Steam Guard code from email: ").strip()
+        # Manual confirmation types
+        if 3 in confirmation_types:
+            # Mobile 2FA
+            code = input("Enter 2FA code from Steam mobile app: ").strip()
+            if code:
+                return self._submit_steamguard_code(login_response["client_id"], code, "device")
 
-            elif confirmation_type == 3:
-                # Mobile authenticator
-                code = input("Enter 2FA code from Steam mobile app: ").strip()
+        elif 2 in confirmation_types:
+            # Email
+            code = input("Enter Steam Guard code from email: ").strip()
+            if code:
+                return self._submit_steamguard_code(login_response["client_id"], code, "email")
 
-            else:
-                # Unknown / unhandled confirmation type
-                continue
-
-            success = self._submit_steamguard_code(login_response["client_id"], code, confirmation_type)
-            return success
-
-        return False
-
-    def _wait_for_approval(self, login_response: dict):
-        """Polls Steam authentication API until user approves sign in on Steam"""
-        url = "https://api.steampowered.com/IAuthenticationService/PollAuthSessionStatus/v1/"
-        request = {
-            "client_id": login_response["client_id"],
-            "request_id": login_response["request_id"]
-        }
-
-        print("Waiting for mobile app approval...")
-
-        interval = 2
-        for attempt in range(24):  # 2 minutes
-            response = requests.post(url, data=request, timeout=10)
-            data = response.json()["response"]
-
-            if data.get("refresh_token"):
-                print("Approved")
-                return True
-
-            time.sleep(interval)
-
-        # Request timed out
-        print("\rWaiting for mobile app approval... ✗")
         return False
 
     def _submit_steamguard_code(self, client_id: str, code: str, confirmation_type: str) -> bool:
@@ -144,14 +127,9 @@ class SteamClient:
             "code": code,
         }
         response = requests.post(url, data=request, timeout=10)
-        if response.ok:
-            print("✓ Steam Guard code accepted")
-            return True
-        else:
-            print("✗ Steam Guard code rejected")
-            return False
+        return response.ok  # Validity will be checked when polling for tokens
 
-    def _fetch_rsa_params(self, username: str) -> dict:
+    def _retrieve_rsa_params(self, username: str) -> dict:
         url = "https://api.steampowered.com/IAuthenticationService/GetPasswordRSAPublicKey/v1/"
         response = requests.get(url, params={"account_name": username}, timeout=10)
 
