@@ -85,8 +85,8 @@ class SteamClient:
         confirmation_types = [c.get("confirmation_type") for c in allowed_confirmations]
 
         needs_mobile_confirmation = any(c == 4 for c in confirmation_types)
-        if needs_mobile_confirmation:
-            print("Login must be approved from the Steam mobile app")
+        if needs_mobile_confirmation and not self._wait_for_approval(login_response):
+            return False
 
         # 'allowed_confirmations' is a dict
         for confirmation_type in confirmation_types:
@@ -102,9 +102,34 @@ class SteamClient:
                 # Unknown / unhandled confirmation type
                 continue
 
-            success = self._submit_steamguard_code(login_response["client_id"], code, str(confirmation_type))
+            success = self._submit_steamguard_code(login_response["client_id"], code, confirmation_type)
             return success
 
+        return False
+
+    def _wait_for_approval(self, login_response: dict):
+        """Polls Steam authentication API until user approves sign in on Steam"""
+        url = "https://api.steampowered.com/IAuthenticationService/PollAuthSessionStatus/v1/"
+        request = {
+            "client_id": login_response["client_id"],
+            "request_id": login_response["request_id"]
+        }
+
+        print("Waiting for mobile app approval...")
+
+        interval = 2
+        for attempt in range(24):  # 2 minutes
+            response = requests.post(url, data=request, timeout=10)
+            data = response.json()["response"]
+
+            if data.get("refresh_token"):
+                print("Approved")
+                return True
+
+            time.sleep(interval)
+
+        # Request timed out
+        print("\rWaiting for mobile app approval... ✗")
         return False
 
     def _submit_steamguard_code(self, client_id: str, code: str, confirmation_type: str) -> bool:
