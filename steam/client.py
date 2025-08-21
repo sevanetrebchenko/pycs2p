@@ -24,10 +24,10 @@ class SteamClient:
 
         if self.session_manager.has_active_session(username):
             print(f"Found existing session for account {username}")
-            print("Establishing authenticated session...")
+            print("Establishing authenticated session...", end=" ")
             cookies = self.session_manager.get_session_cookies(username)
             self._configure_session(cookies)
-            print("Success")
+            print("Done")
             return True
 
         print("Logging in...")

@@ -1,5 +1,6 @@
 .idea
 venv
+demos
 
 # Project configuration files + account credentials
 steam_sessions.json
