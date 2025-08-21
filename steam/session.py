@@ -45,10 +45,11 @@ class SteamSessionManager:
         except Exception as e:
             print(f"Failed to save session file: {e}")
 
-    def save_session(self, username: str, access_token: str, refresh_token: str):
+    def save_session(self, username: str, access_token: str, refresh_token: str, session_id: str):
         self.session_data[username] = {
             "access_token": access_token,
             "refresh_token": refresh_token,
+            "session_id": session_id,
             "steamid": self._get_steamid(access_token),
             "last_updated_time": time.time()
         }
@@ -70,43 +71,57 @@ class SteamSessionManager:
 
         # Cookies follow a strict pattern and can be (re) generated at runtime
         return {
-            "sessionid": "".join(random.choices(string.ascii_lowercase + string.digits, k=24)),
+            "sessionid": session["session_id"],
             "steamLoginSecure": f"{steamid}%7C%7C{access_token}",
             "steamRefresh_steam": session["refresh_token"],
-            "steamCountry": "US%7C"
         }
 
     def has_active_session(self, username: str) -> bool:
-        self._refresh_session_tokens(username)
-        return username in self.session_data
-
-    def _refresh_session_tokens(self, username: str):
         if username not in self.session_data:
             return False
 
         session = self.session_data[username]
+        access_token = session.get("access_token")
+
+        # Check if current access token is still valid
+        if access_token and self._is_access_token_valid(access_token):
+            return True
+
+        # Token is no longer valid, attempt refresh
+        return self._refresh_session_tokens(username)
+
+    def _refresh_session_tokens(self, username: str):
+        session = self.session_data[username]
 
         # Access tokens are short-lived (1-2 hours) JWT tokens that are used to authenticate API calls
-
         # Refresh tokens are long-lived and are used to obtain fresh access tokens via the GenerateAccessTokenForApp API
         # Refresh tokens can be automatically renewed / rotated by Steam when renewal_type = 1
         # Note that this is not guaranteed, and requires full re-authentication (username + password) if expired
+        refresh_token = session.get("refresh_token")
+        if not refresh_token:
+            return False
+
         access_token = session["access_token"]
-        refresh_token = session["refresh_token"]
+
         url = "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/"
         request = {
             "refresh_token": refresh_token,
             "steamid": self._get_steamid(access_token),  # SteamID is embedded in access token even if it's expired
-            "renewal_type": "1"  # Renew refresh token, if necessary
+            "renewal_type": 1,  # Renew refresh token, if necessary
+            "platform_type": "1",  # SteamClient, not web client
+            "website_id": "Community"
         }
 
         response = requests.post(url, data=request, timeout=10)
 
         if response.ok:
-            data = response.json()["response"]
-            updated = False
+            data = response.json().get("response", {})
 
-            # Empty 200 response - current access / refresh token pair is still valid, no change necessary
+            # Empty 200 response - current access/refresh token pair is still valid
+            if not data:
+                return True
+
+            updated = False
 
             # Always take fresh token if provided
             if data.get("access_token"):

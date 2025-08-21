@@ -2,7 +2,8 @@ import time
 import requests
 import rsa
 import base64
-import logging
+import random
+import string
 import re
 from bs4 import BeautifulSoup
 from steam.session import SteamSessionManager
@@ -186,7 +187,7 @@ class SteamClient:
 
         # Save session details for re authentication later
         print("Saving session details...")
-        self.session_manager.save_session(username, tokens["access_token"], tokens["refresh_token"])
+        self.session_manager.save_session(username, tokens["access_token"], tokens["refresh_token"], tokens["session_id"])
         print("Success")
 
         print("Establishing authenticated session...")
@@ -312,7 +313,8 @@ class SteamClient:
             print("Successfully authenticated with Steam")
             return {
                 "refresh_token": refresh_token,
-                "access_token": data["access_token"]  # Required
+                "access_token": data["access_token"],  # Required
+                "session_id": "".join(random.choices(string.ascii_lowercase + string.digits, k=24)),
             }
         return {}
 
@@ -330,7 +332,10 @@ class SteamClient:
         })
 
         # Configure session cookies
-        session.cookies.update(cookies)
+        for name, value in cookies.items():
+            if name == "session_id":
+                name = "sessionid"
+            session.cookies.set(name, value, domain='.steamcommunity.com', path='/')
 
         self.session = session
 
