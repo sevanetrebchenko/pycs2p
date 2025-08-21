@@ -40,81 +40,96 @@ class SteamClient:
 
         # Determine which tab to query from GCPD
         # Supported game modes: wingman, competitive, premier
-        tabs = {
+        supported_game_modes = {
             "wingman": "matchhistorywingman",
             "competitive": "matchhistorycompetitivepermap",
             "premier": "matchhistorypremier"
         }
-        if game_mode not in tabs:
+        if game_mode not in supported_game_modes:
             print(f"Unsupported game mode: {game_mode}")
             return []
 
-        tab = tabs[game_mode]
-        app_id = 730  # CS2's Steam app ID is 730
+        tab = supported_game_modes[game_mode]
 
         # Use the https://steamcommunity.com/my profile alias to avoid having to retrieve user's SteamID
-        base_url = f"https://steamcommunity.com/my/gcpd/{app_id}"
-
-        # Fetch initial GCPD page
-        gcpd_url = f"{base_url}?tab={tab}"
-        headers = {
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-            "X-Requested-With": "XMLHttpRequest"
-        }
-        response = self.session.get(gcpd_url, headers=headers, timeout=30)
+        response = self.session.get(f"https://steamcommunity.com/my/gcpd/730?tab={tab}", timeout=30)
         if not response.ok:
             print(f"Failed to fetch GCPD page: {response.text[:200]} ({response.status_code})")
             return []
 
         # Extract demo links from initial page
-        html = response.text
-        with open("test.html", "w", encoding="utf-8") as file:
-            file.write(html)
+        download_links = self._extract_demo_links(response.text)
 
-        download_links = self._extract_demo_links(html)
+        # For debugging login/authentication
+        # with open("test.html", "w", encoding="utf-8") as file:
+        #     file.write(response.text)
 
         # Extract tokens for pagination
-        continue_token, session_id = self._extract_pagination_tokens(html)
-        print(continue_token)
+        # Responses from GCPD are paginated, with the next page returned when the user presses the 'Load More History' button
+        continue_token, session_id = self._extract_pagination_tokens(response.text)
+
+        # CS2 demos are typically stored for only around 10 days
+        # It is safe to assume that once 3 (arbitrary) empty pages are encountered, we have exceeded this threshold and should stop requesting additional pages
         consecutive_empty_pages = 0
-        stop_on_empty_pages = 5
+        stop_on_empty_pages = 3
+        found_content = len(download_links) > 0
 
-        while continue_token and consecutive_empty_pages < stop_on_empty_pages:
-            # Responses from GCPD are paginated, with the next page returned when the user presses the 'Load More History' button
-            # This logic was reverse engineered from the JavaScript embedded in the GCPD page for handling these requests
+        # Prevent runaway requests by limiting the total number of pages that can be fetched
+        page_count = 0
+        page_limit = 20
 
-            # Construct an AJAX request to retrieve the next page
-            request = {
-                "ajax": True,
-                "tab": tab,
-                "continue_token": continue_token,
-                "sessionid": session_id
-            }
-            response = self.session.get(base_url, params=request, headers=headers)
-            if not response.ok:
-                print(f"Failed to fetch next page: {response.text[:200]} ({response.status_code})")
-                break
-
-            data = response.json()
-            if not data.get("success"):
-                print("AJAX request failed")
-                break
+        while continue_token and consecutive_empty_pages < stop_on_empty_pages and page_count < page_limit:
+            data = self._get_next_page(tab, continue_token, session_id)
 
             # Extract demo links from pagination (AJAX request returns new HTML page content)
             links = self._extract_demo_links(data["html"])
             download_links.extend(links)
 
-            if not links:
-                consecutive_empty_pages += 1
-            else:
+            if links:
+                found_content = True
                 consecutive_empty_pages = 0
+            elif found_content:
+                # Only start counting empty pages after we've processed a page with download links
+                consecutive_empty_pages += 1
 
-            continue_token = data.get('continue_token')
+            continue_token = data.get("continue_token")
+            page_count += 1
 
+        # Explain why processing stopped
+        if not continue_token:
+            print("Reached end of history")
+        elif consecutive_empty_pages == stop_on_empty_pages:
+            print(f"Stopped after {consecutive_empty_pages} consecutive pages with no demo links")
+        elif page_count == page_limit:
+            print(f"Stopped after {page_limit} pages")
+
+        print(f"Found {len(download_links)} demo links")
         return download_links
+
+    def _get_next_page(self, tab: str, continue_token: str, session_id: str) -> dict:
+        # This logic was reverse engineered from the JavaScript embedded in the GCPD page for handling these requests
+        request = {
+            "ajax": True,
+            "tab": tab,
+            "continue_token": continue_token,
+            "sessionid": session_id
+        }
+        url = "https://steamcommunity.com/my/gcpd/730"
+        response = self.session.get(url, params=request)
+        if not response.ok:
+            print(f"Failed to fetch next page: {response.text[:200]} ({response.status_code})")
+            return {}
+
+        data = response.json()
+        if not data.get("success"):
+            print("AJAX request failed")
+            return {}
+
+        return data
 
     def _extract_pagination_tokens(self, html: str) -> tuple:
         # Pagination tokens are extracted from the <script> component of the GCPD page
+        # This logic was reverse engineered from the JavaScript embedded in the GCPD page for handling these requests
         continue_token = None
         session_id = None
 
@@ -132,16 +147,12 @@ class SteamClient:
 
         return continue_token, session_id
 
-
     def _extract_demo_links(self, html: str) -> list:
         download_links = []
         parser = BeautifulSoup(html, "html.parser")
 
         # CS2 demo url format: https://DEMO_URL.dem.bz2/.gz
         elements = parser.find_all("a", href=re.compile(r"https?://.*\.dem(?:\.bz2|\.gz)?", re.I))
-        if elements:
-            print(f"Found {len(elements)} direct download links")
-
         for element in elements:
             href = element.get("href")
             if href:
