@@ -1,9 +1,10 @@
-
 import time
 import requests
 import rsa
 import base64
 import logging
+import re
+from bs4 import BeautifulSoup
 from steam.session import SteamSessionManager
 from steam.credentials import SteamCredentialStore, get_rsa_key_hash
 
@@ -13,6 +14,7 @@ class SteamClient:
         self.session_manager = SteamSessionManager()
         self.credential_store = SteamCredentialStore()
         self.session = None
+        self.username = None
 
     def authenticate(self, username: str = None, password: str = None, save_credentials: bool = True) -> bool:
         username = username or input("Enter Steam account username: ").strip()
@@ -30,6 +32,122 @@ class SteamClient:
         print("Logging in...")
         success = self._login(username, password, save_credentials)
         return success
+
+    def get_demo_links(self, game_mode: str) -> list:
+        if not self.session:
+            print("No active session loaded - did you forget to call authenticate()?")
+            return []
+
+        # Determine which tab to query from GCPD
+        # Supported game modes: wingman, competitive, premier
+        tabs = {
+            "wingman": "matchhistorywingman",
+            "competitive": "matchhistorycompetitivepermap",
+            "premier": "matchhistorypremier"
+        }
+        if game_mode not in tabs:
+            print(f"Unsupported game mode: {game_mode}")
+            return []
+
+        tab = tabs[game_mode]
+        app_id = 730  # CS2's Steam app ID is 730
+
+        # Use the https://steamcommunity.com/my profile alias to avoid having to retrieve user's SteamID
+        base_url = f"https://steamcommunity.com/my/gcpd/{app_id}"
+
+        # Fetch initial GCPD page
+        gcpd_url = f"{base_url}?tab={tab}"
+        headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            "X-Requested-With": "XMLHttpRequest"
+        }
+        response = self.session.get(gcpd_url, headers=headers, timeout=30)
+        if not response.ok:
+            print(f"Failed to fetch GCPD page: {response.text[:200]} ({response.status_code})")
+            return []
+
+        # Extract demo links from initial page
+        html = response.text
+        with open("test.html", "w", encoding="utf-8") as file:
+            file.write(html)
+
+        download_links = self._extract_demo_links(html)
+
+        # Extract tokens for pagination
+        continue_token, session_id = self._extract_pagination_tokens(html)
+        print(continue_token)
+        consecutive_empty_pages = 0
+        stop_on_empty_pages = 5
+
+        while continue_token and consecutive_empty_pages < stop_on_empty_pages:
+            # Responses from GCPD are paginated, with the next page returned when the user presses the 'Load More History' button
+            # This logic was reverse engineered from the JavaScript embedded in the GCPD page for handling these requests
+
+            # Construct an AJAX request to retrieve the next page
+            request = {
+                "ajax": True,
+                "tab": tab,
+                "continue_token": continue_token,
+                "sessionid": session_id
+            }
+            response = self.session.get(base_url, params=request, headers=headers)
+            if not response.ok:
+                print(f"Failed to fetch next page: {response.text[:200]} ({response.status_code})")
+                break
+
+            data = response.json()
+            if not data.get("success"):
+                print("AJAX request failed")
+                break
+
+            # Extract demo links from pagination (AJAX request returns new HTML page content)
+            links = self._extract_demo_links(data["html"])
+            download_links.extend(links)
+
+            if not links:
+                consecutive_empty_pages += 1
+            else:
+                consecutive_empty_pages = 0
+
+            continue_token = data.get('continue_token')
+
+        return download_links
+
+    def _extract_pagination_tokens(self, html: str) -> tuple:
+        # Pagination tokens are extracted from the <script> component of the GCPD page
+        continue_token = None
+        session_id = None
+
+        token_match = re.search(r"var g_sGcContinueToken = [\'\"]([^\'\"]+)[\'\"];", html)
+        if token_match:
+            continue_token = token_match.group(1)
+
+        session_match = re.search(r"g_sessionID = [\'\"]([^\'\"]+)[\'\"];", html)
+        if session_match:
+            session_id = session_match.group(1)
+
+        # Fallback - extract session ID from session cookies
+        if not session_id:
+            session_id = self.session.cookies.get("sessionid")
+
+        return continue_token, session_id
+
+
+    def _extract_demo_links(self, html: str) -> list:
+        download_links = []
+        parser = BeautifulSoup(html, "html.parser")
+
+        # CS2 demo url format: https://DEMO_URL.dem.bz2/.gz
+        elements = parser.find_all("a", href=re.compile(r"https?://.*\.dem(?:\.bz2|\.gz)?", re.I))
+        if elements:
+            print(f"Found {len(elements)} direct download links")
+
+        for element in elements:
+            href = element.get("href")
+            if href:
+                download_links.append(href)
+
+        return download_links
 
     def _login(self, username: str, password: str, save_credentials: bool) -> bool:
         # The account password is encrypted with Steam's public RSA key for an extra layer of security
@@ -63,7 +181,9 @@ class SteamClient:
         print("Establishing authenticated session...")
         cookies = self.session_manager.get_session_cookies(username)
         self._configure_session(cookies)
+        self.username = username
         print("Success")
+        return True
 
     def _get_password(self, username: str, password: str, rsa_params: dict) -> str:
         if not password:
@@ -130,7 +250,7 @@ class SteamClient:
         url = "https://api.steampowered.com/IAuthenticationService/UpdateAuthSessionWithSteamGuardCode/v1/"
         request = {
             "client_id": client_id,
-            "code_type": confirmation_type,
+            "code_type": "3" if confirmation_type == "device" else "2",
             "code": code,
         }
         response = requests.post(url, data=request, timeout=10)
