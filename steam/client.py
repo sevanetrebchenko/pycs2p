@@ -1,4 +1,6 @@
 import time
+from datetime import datetime
+import bs4
 import requests
 import rsa
 import base64
@@ -34,7 +36,7 @@ class SteamClient:
         success = self._login(username, password, save_credentials)
         return success
 
-    def get_demo_links(self, game_mode: str) -> list:
+    def get_match_data(self, game_mode: str) -> list:
         if not self.session:
             print("No active session loaded - did you forget to call authenticate()?")
             return []
@@ -59,7 +61,7 @@ class SteamClient:
             return []
 
         # Extract demo links from initial page
-        download_links = self._extract_demo_links(response.text)
+        matches = self._extract_matches(response.text)
 
         # For debugging login/authentication
         # with open("test.html", "w", encoding="utf-8") as file:
@@ -73,7 +75,7 @@ class SteamClient:
         # It is safe to assume that once 3 (arbitrary) empty pages are encountered, we have exceeded this threshold and should stop requesting additional pages
         consecutive_empty_pages = 0
         stop_on_empty_pages = 3
-        found_content = len(download_links) > 0
+        found_content = len(matches) > 0
 
         # Prevent runaway requests by limiting the total number of pages that can be fetched
         page_count = 0
@@ -83,10 +85,10 @@ class SteamClient:
             data = self._get_next_page(tab, continue_token, session_id)
 
             # Extract demo links from pagination (AJAX request returns new HTML page content)
-            links = self._extract_demo_links(data["html"])
-            download_links.extend(links)
+            _matches = self._extract_matches(data["html"])
+            matches.extend(_matches)
 
-            if links:
+            if _matches:
                 found_content = True
                 consecutive_empty_pages = 0
             elif found_content:
@@ -104,8 +106,8 @@ class SteamClient:
         elif page_count == page_limit:
             print(f"Stopped after {page_limit} pages")
 
-        print(f"Found {len(download_links)} demo links")
-        return download_links
+        print(f"Found {len(matches)} demos")
+        return matches
 
     def _get_next_page(self, tab: str, continue_token: str, session_id: str) -> dict:
         # This logic was reverse engineered from the JavaScript embedded in the GCPD page for handling these requests
@@ -148,18 +150,79 @@ class SteamClient:
 
         return continue_token, session_id
 
-    def _extract_demo_links(self, html: str) -> list:
+    def _extract_matches(self, html: str) -> list:
         download_links = []
         parser = BeautifulSoup(html, "html.parser")
 
-        # CS2 demo url format: https://DEMO_URL.dem.bz2/.gz
-        elements = parser.find_all("a", href=re.compile(r"https?://.*\.dem(?:\.bz2|\.gz)?", re.I))
-        for element in elements:
-            href = element.get("href")
-            if href:
-                download_links.append(href)
+        # For extracting only demo link:
+        # elements = parser.find_all("a", href=re.compile(r"https?://.*\.dem(?:\.bz2|\.gz)?", re.I))
+        # for element in elements:
+        #     print(element.parent.parent.parent)
+        #     href = element.get("href")
+        #     if href:
+        #         download_links.append(href)
 
-        return download_links
+        # This implementation follows the HTML structure of the GCPD page, and is at the mercy of Valve's frontend engineers
+        tables = parser.find_all("table", class_="csgo_scoreboard_inner_left")
+        matches = []
+
+        for table in tables:
+            match = { }
+            rows = table.find_all("tr")
+
+            for row in rows:
+                cell = row.find("td")
+                if not cell:
+                    continue
+
+                text = cell.get_text(strip=True)
+
+                if re.match(r"(Competitive|Wingman|Premier)", text, re.I):
+                    # Game mode and map (e.g. Competitive Inferno)
+                    components = text.split(" ", 1)
+                    match["game_mode"] = components[0].lower()
+                    match["map"] = self._get_map_filename(components[1])
+
+                elif re.search(r"\d{4}-\d{2}-\d{2}.*GMT", text):
+                    # Timestamp (GMT)
+                    text = text.replace(" GMT", "").strip()  # Remove GMT suffix
+                    match["timestamp"] = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")  # Convert to time
+
+                # Download link
+                # CS2 demo url format: https://DEMO_URL.dem.bz2/.gz
+                download_link = cell.find("a", href=re.compile(r"https?://.*\.dem(?:\.bz2|\.gz)?", re.I))
+                if download_link:
+                    match["download_url"] = download_link.get("href")
+
+                    # Only include matches with valid download links
+                    matches.append(match)
+
+        return matches
+
+    def _get_map_filename(self, name: str) -> str:
+        # Non-exhaustive list of (semi) active CS2 maps (Wingman/Competitive)
+        # https://developer.valvesoftware.com/wiki/Counter-Strike_2/Maps
+        mapping = {
+            "Train": "de_train",
+            "Agency": "cs_agency",
+            "Italy": "cs_italy",
+            "Office": "cs_office",
+            "Ancient": "de_ancient",
+            "Ancient (Night)": "de_ancient_night",
+            "Anubis": "de_anubis",
+            "Brewery": "de_brewery",
+            "Cobblestone": "de_cbble",
+            "Dogtown": "de_dogtown",
+            "Dust II": "de_dust2",
+            "Grail": "de_grail",
+            "Inferno": "de_inferno",
+            "Jura": "de_jura",
+            "Mirage": "de_mirage",
+            "Nuke": "de_nuke",
+            "Overpass": "de_overpass",
+            "Vertigo": "de_vertigo",
+        }
+        return mapping[name]
 
     def _login(self, username: str, password: str, save_credentials: bool) -> bool:
         # The account password is encrypted with Steam's public RSA key for an extra layer of security
