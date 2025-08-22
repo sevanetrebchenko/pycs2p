@@ -151,7 +151,6 @@ class SteamClient:
         return continue_token, session_id
 
     def _extract_matches(self, html: str) -> list:
-        download_links = []
         parser = BeautifulSoup(html, "html.parser")
 
         # For extracting only demo link:
@@ -180,8 +179,8 @@ class SteamClient:
                 if re.match(r"(Competitive|Wingman|Premier)", text, re.I):
                     # Game mode and map (e.g. Competitive Inferno)
                     components = text.split(" ", 1)
-                    match["game_mode"] = components[0].lower()
-                    match["map"] = self._get_map_filename(components[1])
+                    match["game_mode"] = components[0]
+                    match["map"] = components[1]
 
                 elif re.search(r"\d{4}-\d{2}-\d{2}.*GMT", text):
                     # Timestamp (GMT)
@@ -192,37 +191,12 @@ class SteamClient:
                 # CS2 demo url format: https://DEMO_URL.dem.bz2/.gz
                 download_link = cell.find("a", href=re.compile(r"https?://.*\.dem(?:\.bz2|\.gz)?", re.I))
                 if download_link:
-                    match["download_url"] = download_link.get("href")
+                    match["download_link"] = download_link.get("href")
 
                     # Only include matches with valid download links
                     matches.append(match)
 
         return matches
-
-    def _get_map_filename(self, name: str) -> str:
-        # Non-exhaustive list of (semi) active CS2 maps (Wingman/Competitive)
-        # https://developer.valvesoftware.com/wiki/Counter-Strike_2/Maps
-        mapping = {
-            "Train": "de_train",
-            "Agency": "cs_agency",
-            "Italy": "cs_italy",
-            "Office": "cs_office",
-            "Ancient": "de_ancient",
-            "Ancient (Night)": "de_ancient_night",
-            "Anubis": "de_anubis",
-            "Brewery": "de_brewery",
-            "Cobblestone": "de_cbble",
-            "Dogtown": "de_dogtown",
-            "Dust II": "de_dust2",
-            "Grail": "de_grail",
-            "Inferno": "de_inferno",
-            "Jura": "de_jura",
-            "Mirage": "de_mirage",
-            "Nuke": "de_nuke",
-            "Overpass": "de_overpass",
-            "Vertigo": "de_vertigo",
-        }
-        return mapping[name]
 
     def _login(self, username: str, password: str, save_credentials: bool) -> bool:
         # The account password is encrypted with Steam's public RSA key for an extra layer of security
