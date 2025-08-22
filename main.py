@@ -3,6 +3,7 @@ import requests
 import bz2
 import gzip
 from pathlib import Path as path
+from demoparser2 import DemoParser
 from steam.client import SteamClient
 
 def get_map_filename(name: str) -> str:
@@ -80,13 +81,16 @@ def download_demo(match: dict, output_directory: path = path("demos")):
     outfile = output_directory / filename
     outfile.parent.mkdir(parents=True, exist_ok=True)
 
+    if outfile.exists():
+        return outfile
+
     download_link = match["download_link"]
     print(f"Processing demo {download_link}")
 
     with requests.get(download_link, stream=True, timeout=30) as response:
         if not response.ok:
             print(f"Failed to download {download_link}: {response.text[:200]} ({response.status_code})")
-            return
+            return None
 
         size = int(response.headers.get('Content-Length', 0))
 
@@ -112,6 +116,17 @@ def download_demo(match: dict, output_directory: path = path("demos")):
 
     decompress_demo(output_directory / download_link.split("/")[-1], outfile)
     print(f"Saved to {outfile}")
+    return outfile
+
+
+def parse_demo(file: path) -> dict:
+    print(file)
+    parser = DemoParser(str(file))
+    max_tick = parser.parse_event("round_end")["tick"].max()
+    wanted_fields = ["kills_total", "deaths_total", "mvps", "headshot_kills_total", "ace_rounds_total",
+                     "4k_rounds_total", "3k_rounds_total"]
+    df = parser.parse_ticks(wanted_fields, ticks=[max_tick])
+    print(df)
 
 
 if __name__ == "__main__":
@@ -120,4 +135,5 @@ if __name__ == "__main__":
         matches = client.get_match_data("competitive")
 
         for match in matches:
-            download_demo(match)
+            file = download_demo(match)
+            data = parse_demo(file)
