@@ -2,9 +2,12 @@
 import requests
 import bz2
 import gzip
+import tempfile
+import os
 from pathlib import Path as path
 from demoparser2 import DemoParser
 from steam.client import SteamClient
+
 
 def get_map_filename(name: str) -> str:
     # Non-exhaustive list of (semi) active CS2 maps (Wingman/Competitive)
@@ -31,6 +34,7 @@ def get_map_filename(name: str) -> str:
     }
     return mapping[name]
 
+
 def get_match_filename(match: dict) -> str:
     # Construct demo filename from extracted match metadata
     # Filename format: YYYY-MM-DD_HHmm_gamemode_map.dem
@@ -39,7 +43,7 @@ def get_match_filename(match: dict) -> str:
     return f"{date}_{time}_{match['game_mode'].lower()}_{get_map_filename(match['map'])}.dem"
 
 
-def decompress_demo(compressed: path, out: path) -> bytes:
+def decompress_demo(compressed: path) -> bytes:
     extension = compressed.suffix
     if extension == ".gz":
         # gzip
@@ -49,52 +53,29 @@ def decompress_demo(compressed: path, out: path) -> bytes:
         decompressor = bz2.BZ2File
         pass
     else:
-        print("Unknown compression algorithm")
-        return bytes()
+        print(f"Unknown compression format: {extension}")
+        return None
 
-    with decompressor(compressed, "rb") as src:
-        with open(out, "wb") as dst:
-            size = 0
-            chunk_size = 1024 * 1024  # 1MB
-
-            # Extract demo data
-            while True:
-                chunk = src.read(chunk_size)
-                if not chunk:
-                    # Finished reading file, unlink compressed file
-                    # compressed.unlink()
-                    break
-
-                dst.write(chunk)
-                size += len(chunk)
-
-                # Print extraction process
-                mb_extracted = size / (1024 * 1024)
-                print(f"\rExtracting: {mb_extracted:.1f} MB", end="", flush=True)
-    print()
+    print("Extracting...", end=" ")
+    with decompressor(compressed, "rb") as file:
+        data = file.read()
+        print("\rExtracting... Done")
+        return data
 
 
-def download_demo(match: dict, output_directory: path = path("demos")):
-    filename = get_match_filename(match)
-
-    # Ensure output directory exists
-    outfile = output_directory / filename
-    outfile.parent.mkdir(parents=True, exist_ok=True)
-
-    if outfile.exists():
-        return outfile
-
-    download_link = match["download_link"]
-    print(f"Processing demo {download_link}")
-
-    with requests.get(download_link, stream=True, timeout=30) as response:
+def download_demo(url: str) -> path:
+    with requests.get(url, stream=True, timeout=30) as response:
         if not response.ok:
-            print(f"Failed to download {download_link}: {response.text[:200]} ({response.status_code})")
+            print(f"Failed to download {url}: {response.text[:200]} ({response.status_code})")
             return None
 
         size = int(response.headers.get('Content-Length', 0))
 
-        with open(f"{output_directory}/{download_link.split('/')[-1]}", "wb") as file:
+        # Download compressed file to temp location
+        # Maintain the file extension so decompress_demo knows which decompression algorithm to use
+        temp = path(tempfile.gettempdir(), os.urandom(24).hex() + url[url.rfind("."):])
+        print(f"Downloading to {temp}")
+        with open(temp, "wb") as file:
             downloaded = 0
 
             for chunk in response.iter_content(chunk_size=8192):
@@ -114,13 +95,11 @@ def download_demo(match: dict, output_directory: path = path("demos")):
                         print(f"\rDownloading: |{bar}| {percent:.1f}% ({mb_downloaded:.1f}/{mb_total:.1f} MB)", end=" ", flush=True)
             print()
 
-    decompress_demo(output_directory / download_link.split("/")[-1], outfile)
-    print(f"Saved to {outfile}")
-    return outfile
+        # Return the temp file location where the compressed demo is stored
+        return temp
 
 
 def parse_demo(file: path) -> dict:
-    print(file)
     parser = DemoParser(str(file))
     max_tick = parser.parse_event("round_end")["tick"].max()
     wanted_fields = ["kills_total", "deaths_total", "mvps", "headshot_kills_total", "ace_rounds_total",
@@ -129,11 +108,32 @@ def parse_demo(file: path) -> dict:
     print(df)
 
 
+def process_match(match: dict):
+    url = match["download_link"]
+    output_filename = path("demos") / get_match_filename(match)
+
+    print(f"Processing demo {url}")
+
+    # Skip downloading demos that have already been downloaded
+    if not output_filename.exists():
+        compressed = download_demo(url)
+        contents = decompress_demo(compressed)
+
+        # Write binary contents to file
+        if contents:
+            with open(output_filename, "wb") as file:
+                file.write(contents)
+            print(f"Saved to {output_filename}")
+
+            compressed.unlink()
+
+    parsed = parse_demo(output_filename)
+
+
 if __name__ == "__main__":
     with SteamClient() as client:
-        client.authenticate()
-        matches = client.get_match_data("competitive")
+        if not client.authenticate():
+            exit()
 
-        for match in matches:
-            file = download_demo(match)
-            data = parse_demo(file)
+        for match in client.get_match_data("competitive"):
+            process_match(match)
