@@ -84,7 +84,7 @@ class SteamSessionManager:
         access_token = session.get("access_token")
 
         # Check if current access token is still valid
-        if access_token and self._is_access_token_valid(access_token):
+        if access_token and self._is_token_valid(access_token):
             return True
 
         # Token is no longer valid, attempt refresh
@@ -101,15 +101,14 @@ class SteamSessionManager:
         if not refresh_token:
             return False
 
-        access_token = session["access_token"]
+        if not self._is_token_valid(refresh_token):
+            return False
 
         url = "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/"
         request = {
             "refresh_token": refresh_token,
-            "steamid": self._get_steamid(access_token),  # SteamID is embedded in access token even if it's expired
+            "steamid": self._get_steamid(refresh_token),
             "renewal_type": 1,  # Renew refresh token, if necessary
-            "platform_type": "1",  # SteamClient, not web client
-            "website_id": "Community"
         }
 
         response = requests.post(url, data=request, timeout=10)
@@ -117,9 +116,10 @@ class SteamSessionManager:
         if response.ok:
             data = response.json().get("response", {})
 
-            # Empty 200 response - current access/refresh token pair is still valid
+            # Empty 200 response (RSA key changed? not sure...)
             if not data:
-                return True
+                print("Failed to refresh access tokens")
+                return False
 
             updated = False
 
@@ -145,8 +145,8 @@ class SteamSessionManager:
 
         print(f"Failed to refresh tokens ({response.status_code})")
 
-    def _is_access_token_valid(self, access_token: str) -> bool:
-        data = parse_token(access_token)
+    def _is_token_valid(self, token: str) -> bool:
+        data = parse_token(token)
         # Token is considered invalid if it expires within the next 5 minutes
         return time.time() < (data["exp"] - 300)
 

@@ -255,7 +255,7 @@ class SteamClient:
             "encrypted_password": password,
             "encryption_timestamp": rsa_params["timestamp"],
             "remember_login": "true",
-            "platform_type": "1",  # SteamClient, not web client
+            "platform_type": 2,  # SteamClient, not web client
             "website_id": "Community"
         }
         response = requests.post(url, data=request)
