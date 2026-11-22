@@ -21,6 +21,7 @@ def get_map_filename(name: str) -> str:
         "Ancient (Night)": "de_ancient_night",
         "Anubis": "de_anubis",
         "Brewery": "de_brewery",
+        "Cache": "de_cache",
         "Cobblestone": "de_cbble",
         "Dogtown": "de_dogtown",
         "Dust II": "de_dust2",
@@ -32,15 +33,22 @@ def get_map_filename(name: str) -> str:
         "Overpass": "de_overpass",
         "Vertigo": "de_vertigo",
     }
+    if name not in mapping:
+        print(f"Unknown/unsupported map: {name}")
+        return None
     return mapping[name]
 
 
 def get_match_filename(match: dict) -> str:
     # Construct demo filename from extracted match metadata
     # Filename format: YYYY-MM-DD_HHmm_gamemode_map.dem
+    map_filename = get_map_filename(match["map"])
+    if not map_filename:
+        return None
+
     date = match["timestamp"].strftime("%Y-%m-%d")
     time = match["timestamp"].strftime("%H%M")
-    return f"{date}_{time}_{match['game_mode'].lower()}_{get_map_filename(match['map'])}.dem"
+    return f"{date}_{time}_{match['game_mode'].lower()}_{map_filename}.dem"
 
 
 def decompress_demo(compressed: path) -> bytes:
@@ -110,7 +118,12 @@ def parse_demo(file: path) -> dict:
 
 def process_match(match: dict):
     url = match["download_link"]
-    output_filename = path("demos") / get_match_filename(match)
+    match_filename = get_match_filename(match)
+    if not match_filename:
+        print(f"Skipping demo {url}")
+        return
+
+    output_filename = path("demos") / match_filename
 
     print(f"Processing demo {url}")
 

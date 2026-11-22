@@ -1,5 +1,5 @@
 requests~=2.32.4
-demoparser2~=0.39.0
+demoparser2~=0.42.2
 beautifulsoup4~=4.13.4
 steam~=1.4.4
 rsa~=4.7
