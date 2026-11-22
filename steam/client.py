@@ -255,8 +255,13 @@ class SteamClient:
             "encrypted_password": password,
             "encryption_timestamp": rsa_params["timestamp"],
             "remember_login": "true",
-            "platform_type": 2,  # SteamClient, not web client
-            "website_id": "Community"
+            # EAuthTokenPlatformType: 1 = SteamClient, 2 = WebBrowser, 3 = MobileApp
+            # WebBrowser refresh tokens cannot be exchanged for new access tokens via GenerateAccessTokenForApp (Steam returns an empty response), so sessions would expire with the ~24h access token
+            # MobileApp tokens can be refreshed (and renewed) through that API and still work for steamcommunity.com cookies
+            "platform_type": 3,
+            "website_id": "Mobile",
+            "persistence": 1,  # ESessionPersistence_Persistent
+            "device_friendly_name": "pycs2p",
         }
         response = requests.post(url, data=request)
         if not response.ok:
@@ -284,25 +289,28 @@ class SteamClient:
             # Mobile 2FA
             code = input("Enter 2FA code from Steam mobile app: ").strip()
             if code:
-                return self._submit_steamguard_code(login_response["client_id"], code, "device")
+                return self._submit_steamguard_code(login_response, code, "device")
 
         elif 2 in confirmation_types:
             # Email
             code = input("Enter Steam Guard code from email: ").strip()
             if code:
-                return self._submit_steamguard_code(login_response["client_id"], code, "email")
+                return self._submit_steamguard_code(login_response, code, "email")
 
         print("Unknown / invalid sign-in confirmation type")
         return False
 
-    def _submit_steamguard_code(self, client_id: str, code: str, confirmation_type: str) -> bool:
+    def _submit_steamguard_code(self, login_response: dict, code: str, confirmation_type: str) -> bool:
         url = "https://api.steampowered.com/IAuthenticationService/UpdateAuthSessionWithSteamGuardCode/v1/"
         request = {
-            "client_id": client_id,
+            "client_id": login_response["client_id"],
+            "steamid": login_response["steamid"],
             "code_type": "3" if confirmation_type == "device" else "2",
             "code": code,
         }
         response = requests.post(url, data=request, timeout=10)
+        if not response.ok:
+            print(f"Failed to submit Steam Guard code: {response.text[:200]} ({response.status_code})")
         return response.ok  # Validity will be checked when polling for tokens
 
     def _retrieve_rsa_params(self, username: str) -> dict:

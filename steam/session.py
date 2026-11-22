@@ -98,10 +98,8 @@ class SteamSessionManager:
         # Refresh tokens can be automatically renewed / rotated by Steam when renewal_type = 1
         # Note that this is not guaranteed, and requires full re-authentication (username + password) if expired
         refresh_token = session.get("refresh_token")
-        if not refresh_token:
-            return False
-
-        if not self._is_token_valid(refresh_token):
+        if not refresh_token or not self._is_token_valid(refresh_token):
+            self._remove_session(username)
             return False
 
         url = "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/"
@@ -116,34 +114,36 @@ class SteamSessionManager:
         if response.ok:
             data = response.json().get("response", {})
 
-            # Empty 200 response (RSA key changed? not sure...)
-            if not data:
-                print("Failed to refresh access tokens")
+            # Steam returns an empty 200 response for refresh tokens it won't exchange. so a full login is required
+            if not data.get("access_token"):
+                print("Failed to refresh access tokens, please re-login")
+                self._remove_session(username)
                 return False
 
-            updated = False
+            session["access_token"] = data["access_token"]
 
-            # Always take fresh token if provided
-            if data.get("access_token"):
-                session["access_token"] = data["access_token"]
-                updated = True
+            # Refresh token is only returned when Steam decides to rotate it
             if data.get("refresh_token"):
                 session["refresh_token"] = data["refresh_token"]
-                updated = True
 
-            if updated:
-                print("Refreshed session tokens")
-                session["last_updated_time"] = time.time()
-
+            print("Refreshed session tokens")
+            session["last_updated_time"] = time.time()
             self._save_session_data()
             return True
 
         if response.status_code in [400, 401, 403]:
             # Session tokens are no longer valid, remove session
-            del self.session_data[username]
+            self._remove_session(username)
             return False
 
+        # Transient failure (5xx, rate limiting, ...), keep the session so the refresh can be retried later
         print(f"Failed to refresh tokens ({response.status_code})")
+        return False
+
+    def _remove_session(self, username: str) -> None:
+        # Remove stale session
+        if self.session_data.pop(username, None) is not None:
+            self._save_session_data()
 
     def _is_token_valid(self, token: str) -> bool:
         data = parse_token(token)
