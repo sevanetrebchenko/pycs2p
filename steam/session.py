@@ -1,9 +1,10 @@
-import os
-import json
-import time
 import base64
-import random
-import string
+import fcntl
+import json
+import os
+import time
+from contextlib import contextmanager
+from pathlib import Path
 
 import requests
 
@@ -27,9 +28,19 @@ def parse_token(token) -> dict:
 
 
 class SteamSessionManager:
-    def __init__(self, session_file="steam_sessions.json"):
-        self.session_file = session_file
-        self.session_data = self._load_session_data()
+    def __init__(self, credentials_directory: Path):
+        self.session_file = credentials_directory / "steam_sessions.json"
+        self.lock_file = credentials_directory / "steam_sessions.lock"
+        self.session_data = {}
+
+    @contextmanager
+    def _lock(self):
+        # Every tool sharing the credentials directory takes this lock before reading, refreshing or writing sessions
+        # Steam can rotate the refresh token on renewal, so access without proper synchronization could cache a token that was already replaced
+        with open(self.lock_file, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.session_data = self._load_session_data()
+            yield
 
     def _load_session_data(self) -> dict:
         if not os.path.exists(self.session_file):
@@ -39,21 +50,19 @@ class SteamSessionManager:
             return json.load(file)
 
     def _save_session_data(self) -> None:
-        try:
-            with open(self.session_file, "w") as file:
-                json.dump(self.session_data, file, indent=4)
-        except Exception as e:
-            print(f"Failed to save session file: {e}")
+        with open(self.session_file, "w") as file:
+            json.dump(self.session_data, file, indent=4)
 
     def save_session(self, username: str, access_token: str, refresh_token: str, session_id: str):
-        self.session_data[username] = {
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-            "session_id": session_id,
-            "steamid": self._get_steamid(access_token),
-            "last_updated_time": time.time()
-        }
-        self._save_session_data()
+        with self._lock():
+            self.session_data[username] = {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "session_id": session_id,
+                "steamid": self._get_steamid(access_token),
+                "last_updated_time": time.time()
+            }
+            self._save_session_data()
 
     def get_session_cookies(self, username: str) -> dict:
         """Gets session cookies for authenticating web requests"""
@@ -77,18 +86,19 @@ class SteamSessionManager:
         }
 
     def has_active_session(self, username: str) -> bool:
-        if username not in self.session_data:
-            return False
+        with self._lock():
+            if username not in self.session_data:
+                return False
 
-        session = self.session_data[username]
-        access_token = session.get("access_token")
+            session = self.session_data[username]
+            access_token = session.get("access_token")
 
-        # Check if current access token is still valid
-        if access_token and self._is_token_valid(access_token):
-            return True
+            # Check if current access token is still valid
+            if access_token and self._is_token_valid(access_token):
+                return True
 
-        # Token is no longer valid, attempt refresh
-        return self._refresh_session_tokens(username)
+            # Token is no longer valid, attempt refresh
+            return self._refresh_session_tokens(username)
 
     def _refresh_session_tokens(self, username: str):
         session = self.session_data[username]
@@ -137,8 +147,7 @@ class SteamSessionManager:
             return False
 
         # Transient failure (5xx, rate limiting, ...), keep the session so the refresh can be retried later
-        print(f"Failed to refresh tokens ({response.status_code})")
-        return False
+        raise RuntimeError(f"Failed to refresh tokens ({response.status_code})")
 
     def _remove_session(self, username: str) -> None:
         # Remove stale session

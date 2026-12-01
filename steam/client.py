@@ -1,45 +1,46 @@
+import base64
+import getpass
+import random
+import re
+import string
 import time
 from datetime import datetime
-import bs4
+from pathlib import Path
+
 import requests
 import rsa
-import base64
-import random
-import string
-import re
 from bs4 import BeautifulSoup
+
 from steam.session import SteamSessionManager
-from steam.credentials import SteamCredentialStore, get_rsa_key_hash
 
 
 class SteamClient:
-    def __init__(self):
-        self.session_manager = SteamSessionManager()
-        self.credential_store = SteamCredentialStore()
+    def __init__(self, credentials_directory: Path):
+        self.session_manager = SteamSessionManager(credentials_directory)
         self.session = None
         self.username = None
 
-    def authenticate(self, username: str = None, password: str = None, save_credentials: bool = True) -> bool:
-        username = username or input("Enter Steam account username: ").strip()
-        if not username:
-            return False
+    def load_session(self, username: str) -> None:
+        # Only restores a saved session, logging in again requires the interactive login command
+        if not self.session_manager.has_active_session(username):
+            raise RuntimeError(f"No valid session for account {username}, run login to log in again")
 
-        if self.session_manager.has_active_session(username):
-            print(f"Found existing session for account {username}")
-            print("Establishing authenticated session...", end=" ")
-            cookies = self.session_manager.get_session_cookies(username)
-            self._configure_session(cookies)
-            print("Done")
-            return True
+        print(f"Found existing session for account {username}")
+        cookies = self.session_manager.get_session_cookies(username)
+        self._configure_session(cookies)
+        self.username = username
+
+    def login(self) -> None:
+        username = input("Enter Steam account username: ").strip()
+        if not username:
+            raise RuntimeError("No username entered")
 
         print("Logging in...")
-        success = self._login(username, password, save_credentials)
-        return success
+        self._login(username)
 
     def get_match_data(self, game_mode: str) -> list:
         if not self.session:
-            print("No active session loaded - did you forget to call authenticate()?")
-            return []
+            raise RuntimeError("No active session loaded, call load_session() first")
 
         # Determine which tab to query from GCPD
         # Supported game modes: wingman, competitive, premier
@@ -49,16 +50,14 @@ class SteamClient:
             "premier": "matchhistorypremier"
         }
         if game_mode not in supported_game_modes:
-            print(f"Unsupported game mode: {game_mode}")
-            return []
+            raise RuntimeError(f"Unsupported game mode: {game_mode}")
 
         tab = supported_game_modes[game_mode]
 
         # Use the https://steamcommunity.com/my profile alias to avoid having to retrieve user's SteamID
         response = self.session.get(f"https://steamcommunity.com/my/gcpd/730?tab={tab}", timeout=30)
         if not response.ok:
-            print(f"Failed to fetch GCPD page: {response.text[:200]} ({response.status_code})")
-            return []
+            raise RuntimeError(f"Failed to fetch GCPD page: {response.text[:200]} ({response.status_code})")
 
         # Extract demo links from initial page
         matches = self._extract_matches(response.text)
@@ -120,13 +119,11 @@ class SteamClient:
         url = "https://steamcommunity.com/my/gcpd/730"
         response = self.session.get(url, params=request)
         if not response.ok:
-            print(f"Failed to fetch next page: {response.text[:200]} ({response.status_code})")
-            return {}
+            raise RuntimeError(f"Failed to fetch next page: {response.text[:200]} ({response.status_code})")
 
         data = response.json()
         if not data.get("success"):
-            print("AJAX request failed")
-            return {}
+            raise RuntimeError("AJAX request for the next GCPD page failed")
 
         return data
 
@@ -198,55 +195,22 @@ class SteamClient:
 
         return matches
 
-    def _login(self, username: str, password: str, save_credentials: bool) -> bool:
+    def _login(self, username: str) -> None:
         # The account password is encrypted with Steam's public RSA key for an extra layer of security
         rsa_params = self._retrieve_rsa_params(username)
-        password = self._get_password(username, password, rsa_params)
+        password = getpass.getpass(f"Enter password for account {username}: ")
+        encrypted_password = self._encrypt_password(password, rsa_params)
 
-        response = self._login_with_credentials(username, password, rsa_params)
-        if not response:
-            return False
-
-        authenticated = self._complete_steamguard_challenge(response)
-        if not authenticated:
-            return False
+        response = self._login_with_credentials(username, encrypted_password, rsa_params)
+        self._complete_steamguard_challenge(response)
 
         # Authentication succeeded, poll Steam for tokens
         tokens = self._retrieve_tokens(response)
-        if not tokens:
-            return False
-
-        if save_credentials:
-            # Cache authentication details
-            print("Saving account details...")
-            self.credential_store.register_account(username, password, rsa_params)
-            print("Success")
 
         # Save session details for re authentication later
         print("Saving session details...")
         self.session_manager.save_session(username, tokens["access_token"], tokens["refresh_token"], tokens["session_id"])
         print("Success")
-
-        print("Establishing authenticated session...")
-        cookies = self.session_manager.get_session_cookies(username)
-        self._configure_session(cookies)
-        self.username = username
-        print("Success")
-        return True
-
-    def _get_password(self, username: str, password: str, rsa_params: dict) -> str:
-        if not password:
-            credentials = self.credential_store.get_account_credentials(username)
-            if credentials:
-                # Found cached password for the specified username
-                if get_rsa_key_hash(rsa_params) == credentials["key"]:
-                    # Password was hashed with the same key and is still valid
-                    print("Found existing credentials")
-                    return credentials["password"]
-
-        # Password was not provided or RSA hash differs, needs re-encryption
-        password = password or input(f"Enter password for account {username}: ").strip()
-        return self._encrypt_password(password, rsa_params)
 
     def _login_with_credentials(self, username: str, password: str, rsa_params: dict) -> dict:
         url = "https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaCredentials/v1/"
@@ -263,63 +227,62 @@ class SteamClient:
             "persistence": 1,  # ESessionPersistence_Persistent
             "device_friendly_name": "pycs2p",
         }
-        response = requests.post(url, data=request)
+        response = requests.post(url, data=request, timeout=10)
         if not response.ok:
-            print(f"Failed to initiate authentication session: {response.text[:200]} ({response.status_code})")
-            return {}
-        return response.json()["response"]
+            raise RuntimeError(f"Failed to initiate authentication session: {response.text[:200]} ({response.status_code})")
 
-    def _complete_steamguard_challenge(self, login_response: dict) -> bool:
+        # Steam answers a wrong username or password with an empty response
+        data = response.json()["response"]
+        if "client_id" not in data:
+            raise RuntimeError("Steam rejected the login, check the username and password")
+
+        return data
+
+    def _complete_steamguard_challenge(self, login_response: dict) -> None:
         allowed_confirmations = login_response.get("allowed_confirmations", [])
         if not allowed_confirmations:
-            return True  # No 2FA needed
+            return  # No 2FA needed
 
         # Steam authentication requirements are alternate, not cumulative
         # Once any one method is satisfied, authentication is complete
         # Furthermore, authentication tokens are only returned on the first successful authentication method
         confirmation_types = [c.get("confirmation_type") for c in allowed_confirmations]
 
-        # Priority order: mobile approval (4) > mobile 2FA code (3) > email code (2)
+        # Priority order: mobile approval (4) > mobile 2FA code (3)
         if 4 in confirmation_types:
             print("Waiting on mobile confirmation...")
-            return True  # Confirmation will be detected when polling for tokens
+            return  # Confirmation will be detected when polling for tokens
 
-        # Manual confirmation types
         if 3 in confirmation_types:
             # Mobile 2FA
             code = input("Enter 2FA code from Steam mobile app: ").strip()
-            if code:
-                return self._submit_steamguard_code(login_response, code, "device")
+            if not code:
+                raise RuntimeError("No Steam Guard code entered")
 
-        elif 2 in confirmation_types:
-            # Email
-            code = input("Enter Steam Guard code from email: ").strip()
-            if code:
-                return self._submit_steamguard_code(login_response, code, "email")
+            self._submit_steamguard_code(login_response, code)
+            return
 
-        print("Unknown / invalid sign-in confirmation type")
-        return False
+        raise RuntimeError(f"Unsupported sign-in confirmation types: {confirmation_types}")
 
-    def _submit_steamguard_code(self, login_response: dict, code: str, confirmation_type: str) -> bool:
+    def _submit_steamguard_code(self, login_response: dict, code: str) -> None:
         url = "https://api.steampowered.com/IAuthenticationService/UpdateAuthSessionWithSteamGuardCode/v1/"
         request = {
             "client_id": login_response["client_id"],
             "steamid": login_response["steamid"],
-            "code_type": "3" if confirmation_type == "device" else "2",
+            "code_type": "3",  # EAuthSessionGuardType_DeviceCode
             "code": code,
         }
         response = requests.post(url, data=request, timeout=10)
+        # Validity of the code itself is checked when polling for tokens
         if not response.ok:
-            print(f"Failed to submit Steam Guard code: {response.text[:200]} ({response.status_code})")
-        return response.ok  # Validity will be checked when polling for tokens
+            raise RuntimeError(f"Failed to submit Steam Guard code: {response.text[:200]} ({response.status_code})")
 
     def _retrieve_rsa_params(self, username: str) -> dict:
         url = "https://api.steampowered.com/IAuthenticationService/GetPasswordRSAPublicKey/v1/"
         response = requests.get(url, params={"account_name": username}, timeout=10)
 
         if not response.ok:
-            print(f"Failed to get RSA parameters: {response.text[:200]} ({response.status_code})")
-            return {}
+            raise RuntimeError(f"Failed to get RSA parameters: {response.text[:200]} ({response.status_code})")
 
         data = response.json()["response"]
         mod = int(data["publickey_mod"], 16)
@@ -361,7 +324,8 @@ class SteamClient:
                 "access_token": data["access_token"],  # Required
                 "session_id": "".join(random.choices(string.ascii_lowercase + string.digits, k=24)),
             }
-        return {}
+
+        raise RuntimeError("Timed out waiting for the login to be approved")
 
     def _configure_session(self, cookies: dict) -> None:
         session = requests.session()
